@@ -1,0 +1,5 @@
+supabase
+fastapi
+python-telegram-bot
+uvicorn
+requests
