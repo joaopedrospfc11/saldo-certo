@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SaldoCerto.py - Bot financeiro com suporte a cartão, limites, financeira (Nubank/Caixa/Inter...) e correções de I/O para BytesIO.
+# SaldoCerto.py - Bot financeiro consolidado (suporte a cartão, financeiras, limites, CSV seguro)
 
 import os
 import sqlite3
@@ -22,12 +22,18 @@ from telegram.ext import (
 )
 
 # ===== CONFIGURAÇÃO =====
-TELEGRAM_TOKEN = os.environ.get("BOT_TOKEN")
+# Preferir variável de ambiente (bom para Vercel), mas permitir token hardcoded para testes locais.
+TELEGRAM_TOKEN = os.environ.get("BOT_TOKEN") or "8319337394:AAFrrd64nlaGcMPJyQ5j7247QdFNAVAVTIA"
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# usar /tmp para persistência no ambiente serverless (Vercel)
-DB = os.path.join("/tmp", "saldo_certo.db")
+# usar /tmp para persistência no ambiente serverless (Vercel). Se /tmp não existir (local), usa arquivo local.
+DEFAULT_DB_PATH = os.path.join("/tmp", "saldo_certo.db")
+if not os.path.isdir("/tmp"):
+    DB = "saldo_certo.db"
+else:
+    DB = DEFAULT_DB_PATH
+
 conn = None
 
 STOPWORDS = {"de", "do", "da", "em", "no", "na", "para", "ao", "à", "e", "com", "o", "a", "um", "uma", "por", "dos", "das"}
@@ -55,7 +61,7 @@ def init_db():
     global conn
     conn = sqlite3.connect(DB, check_same_thread=False)
     c = conn.cursor()
-    # criar tabela básica (inclui 'financeira' e 'cleared' no schema; ensure_* cuidará de versões antigas)
+    # criar tabela com cleared e financeira (compatível com versões antigas que não tinham essas colunas)
     c.execute("""CREATE TABLE IF NOT EXISTS transactions(
         id INTEGER PRIMARY KEY,
         user_id TEXT,
@@ -82,6 +88,9 @@ def init_db():
     ensure_financeira_column()
 
 def ensure_cleared_column():
+    """
+    Verifica se a coluna 'cleared' existe; se não existir, adiciona com default 1.
+    """
     c = conn.cursor()
     c.execute("PRAGMA table_info(transactions)")
     cols = [r[1] for r in c.fetchall()]
@@ -107,6 +116,13 @@ def ensure_financeira_column():
 
 # ===== TRANSAÇÕES =====
 def add_transaction(user_id: str, amount: float, category: str, note: str = "", ttype: str = None, financeira: Optional[str] = None) -> List[str]:
+    """
+    Regras:
+     - compras no cartão: stored as negative expense, cleared=0 (pendente), opcionalmente com financeira
+     - pagamento de fatura: stored as expense (negative), cleared=1 (afeta saldo) e aplica pending FIFO (opcionalmente por financeira)
+     - transações normais: stored with cleared=1
+    Retorna lista de mensagens de alerta a serem enviadas ao usuário.
+    """
     alerts: List[str] = []
     if ttype is None:
         ttype = "income" if amount >= 0 else "expense"
@@ -135,7 +151,6 @@ def add_transaction(user_id: str, amount: float, category: str, note: str = "", 
         )
         conn.commit()
         alerts.append(f"📉 Pagamento de fatura registrado: R$ {abs(amt):.2f}")
-        # aplica somente às pendentes daquela financeira (se fornecida)
         apply_payment_to_pending(user_id, abs(amt), financeira=financeira)
         alerts += check_limit_alerts_for_user(user_id)
         return alerts
@@ -221,6 +236,10 @@ def get_total_income(user_id: str, since: Optional[str] = None) -> float:
     return float(r or 0.0)
 
 def get_transactions(user_id: str, since: Optional[str] = None, include_pending: bool = True):
+    """
+    Retorna linhas com (date, amount, category, note, cleared, financeira)
+    Compatível com versões antigas (se 'financeira' não existir no schema, PRAGMA tratou disso).
+    """
     c = conn.cursor()
     query = "SELECT date,amount,category,note,cleared,financeira FROM transactions WHERE user_id=?"
     params = [str(user_id)]
@@ -279,16 +298,30 @@ def get_card_totals_by_financeira(user_id: str, since: Optional[str] = None):
 
 # ===== CSV: gerador seguro (não fecha BytesIO prematuramente) =====
 def generate_csv_bytes(user_id: str, since: Optional[str] = None, include_pending: bool = True, monthly: bool = False):
+    """
+    Retorna (bio, filename) com bio sendo um BytesIO aberto e pronto para enviar.
+    O chamador deve:
+      bio.seek(0)
+      await send_document(... document=InputFile(bio, filename=...))
+      bio.close()
+    """
     rows = get_transactions(user_id, since, include_pending)
     if not rows:
         return None
     bio = io.BytesIO()
+    # Criar TextIOWrapper e manter referência para evitar fechamento inesperado
     text_wrapper = io.TextIOWrapper(bio, encoding='utf-8-sig', newline='', write_through=True)
     writer = csv.writer(text_wrapper, quoting=csv.QUOTE_MINIMAL)
     writer.writerow(["date", "amount", "category", "note", "cleared", "financeira"])
     for r in rows:
-        writer.writerow(list(r))
+        # garantir que sempre haja 6 colunas (compat com retornos antigos)
+        row_list = list(r)
+        while len(row_list) < 6:
+            row_list.append("")
+        writer.writerow(row_list)
+    # flush do wrapper para garantir que bytes estejam no buffer
     text_wrapper.flush()
+    # Não fechar text_wrapper; fecharemos bio pelo chamador após envio
     bio.seek(0)
     filename = "transacoes_mes.csv" if monthly else "transacoes.csv"
     return bio, filename
@@ -535,10 +568,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/limite <categoria> <valor> - definir limite mensal\n"
         "/saldo - ver saldo atual\n"
         "/ajustar_db - corrigir schema do DB\n"
-        "Envie: 'Gastei 50 no mercado', 'Gastei 20 com cartão de crédito Nubank', 'Paguei 1000 de cartão', 'Recebi 2000 salário'",
+        "Envie: 'Gastei 50 no mercado', 'Gastei 20 no cartão Nubank', 'Paguei 1000 de cartão', 'Recebi 2000 salário'",
         reply_markup=get_main_keyboard()
     )
 
+# ===== HANDLER DE MENSAGENS =====
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     user_id = update.effective_user.id

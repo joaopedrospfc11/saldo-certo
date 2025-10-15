@@ -1,5 +1,7 @@
-supabase
-fastapi
-python-telegram-bot
-uvicorn
-requests
+fastapi==0.115.0
+python-dotenv==1.0.1
+requests==2.32.3
+supabase==2.5.1
+uvicorn==0.30.1
+python-telegram-bot==21.4
+openpyxl==3.1.5
